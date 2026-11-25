@@ -11,6 +11,7 @@ use Magento\Catalog\Api\Data\ProductInterface;
 use Magento\Catalog\Api\ProductAttributeRepositoryInterface;
 use Magento\Catalog\Model\Product;
 use Magento\Catalog\Model\Product\Media\Config;
+use Magento\Catalog\Model\ResourceModel\Eav\Attribute as CatalogAttribute;
 use Magento\Catalog\Model\ResourceModel\Product\Gallery;
 use Magento\Catalog\Model\ResourceModel\Product\MediaGalleryValue;
 use Magento\Eav\Model\ResourceModel\AttributeValue;
@@ -659,7 +660,8 @@ class CreateHandler implements ExtensionInterface
         array $clearImages,
         array $newImages
     ): void {
-        $storeId = $this->getStoreIdForUpdate($product);
+        $attribute = $this->eavConfig->getEntityAttributes(Product::ENTITY)[$mediaAttrCode] ?? null;
+        $storeId = $this->getStoreIdForMediaAttribute($product, $attribute);
         $oldValue = $this->getMediaAttributeStoreValue($product, $mediaAttrCode, $storeId);
         // Prevent from breaking store inheritance
         if ($oldValue !== false || $storeId === Store::DEFAULT_STORE_ID) {
@@ -678,8 +680,47 @@ class CreateHandler implements ExtensionInterface
                     $newValue,
                     $storeId
                 );
+                foreach ($this->getWebsiteSiblingStoreIds($attribute, $storeId) as $siblingStoreId) {
+                    if ($this->getMediaAttributeStoreValue($product, $mediaAttrCode, $siblingStoreId) === $oldValue) {
+                        $product->addAttributeUpdate($mediaAttrCode, $newValue, $siblingStoreId);
+                    }
+                }
             }
         }
+    }
+
+    /**
+     * Get store id the media attribute value is saved with
+     *
+     * A global attribute only has a value row at the default store, whatever store the product is edited in.
+     *
+     * @param Product $product
+     * @param CatalogAttribute|null $attribute
+     * @return int
+     */
+    private function getStoreIdForMediaAttribute(Product $product, ?CatalogAttribute $attribute): int
+    {
+        return $attribute?->isScopeGlobal() ? Store::DEFAULT_STORE_ID : $this->getStoreIdForUpdate($product);
+    }
+
+    /**
+     * Get the other store views of the website for a website scoped attribute
+     *
+     * The entity save writes a website scoped value to every store view of the website, while
+     * addAttributeUpdate() only rewrites the row of the edited store view.
+     *
+     * @param CatalogAttribute|null $attribute
+     * @param int $storeId
+     * @return int[]
+     */
+    private function getWebsiteSiblingStoreIds(?CatalogAttribute $attribute, int $storeId): array
+    {
+        if ($storeId === Store::DEFAULT_STORE_ID || !$attribute?->isScopeWebsite()) {
+            return [];
+        }
+        $websiteStoreIds = array_map('intval', $this->storeManager->getStore($storeId)->getWebsite()->getStoreIds());
+
+        return array_values(array_diff($websiteStoreIds, [$storeId]));
     }
 
     /**

@@ -7,6 +7,8 @@ declare(strict_types=1);
 
 namespace Magento\Catalog\Model\Product\Gallery;
 
+use Magento\Catalog\Api\Data\ProductInterface;
+use Magento\Catalog\Api\ProductAttributeRepositoryInterface;
 use Magento\Catalog\Api\ProductRepositoryInterface;
 use Magento\Catalog\Model\Product;
 use Magento\Catalog\Model\Product\Attribute\Source\Status;
@@ -14,7 +16,11 @@ use Magento\Catalog\Model\Product\Type;
 use Magento\Catalog\Model\Product\Visibility;
 use Magento\Catalog\Model\ResourceModel\Product as ProductResource;
 use Magento\Catalog\Model\ResourceModel\Product\Gallery;
+use Magento\Eav\Model\Config as EavConfig;
+use Magento\Eav\Model\Entity\Attribute\ScopedAttributeInterface;
+use Magento\Framework\EntityManager\MetadataPool;
 use Magento\Framework\ObjectManagerInterface;
+use Magento\Store\Model\StoreManagerInterface;
 use Magento\TestFramework\Helper\Bootstrap;
 use PHPUnit\Framework\Attributes\DataProvider;
 
@@ -281,6 +287,89 @@ class CreateHandlerTest extends \PHPUnit\Framework\TestCase
             $product->getStoreId()
         );
         $this->assertEquals(self::$fileName, $mediaAttributeValue);
+    }
+
+    /**
+     * The saved image roles must never keep the temporary upload name, whatever the scope of the role attribute.
+     *
+     * @magentoDataFixture Magento/Store/_files/second_store.php
+     * @magentoDataFixture Magento/Catalog/_files/product_simple.php
+     * @magentoDataFixture Magento/Catalog/_files/product_image.php
+     * @param int $smallImageScope
+     * @return void
+     */
+    #[DataProvider('roleAttributeScopeProvider')]
+    public function testExecuteReplacesTemporaryRoleValueWhenSavedAtStoreView(int $smallImageScope): void
+    {
+        $attributeRepository = $this->objectManager->get(ProductAttributeRepositoryInterface::class);
+        $smallImage = $attributeRepository->get('small_image');
+        $originalScope = (int) $smallImage->getIsGlobal();
+        $smallImage->setIsGlobal($smallImageScope);
+        $attributeRepository->save($smallImage);
+        $this->objectManager->get(EavConfig::class)->clear();
+        $this->assertSame(
+            $smallImageScope,
+            (int) $attributeRepository->get('small_image')->getIsGlobal(),
+            'The attribute scope was not changed, the test would not cover what it claims to'
+        );
+
+        try {
+            $storeId = (int) $this->objectManager->get(StoreManagerInterface::class)
+                ->getStore('fixture_second_store')
+                ->getId();
+            $tmpFile = self::$fileName . '.tmp';
+            $product = $this->productRepository->get('simple', true, $storeId, true);
+            $product->setData(
+                'media_gallery',
+                ['images' => [['file' => $tmpFile, 'label' => '', 'position' => 1, 'media_type' => 'image']]]
+            );
+            foreach (['image', 'small_image', 'thumbnail'] as $role) {
+                $product->setData($role, $tmpFile);
+            }
+            $product->save();
+
+            $linkField = $this->objectManager->get(MetadataPool::class)
+                ->getMetadata(ProductInterface::class)
+                ->getLinkField();
+            $connection = $this->productResource->getConnection();
+            $select = $connection->select()
+                ->from(['v' => $this->productResource->getTable('catalog_product_entity_varchar')], ['value'])
+                ->join(
+                    ['a' => $this->productResource->getTable('eav_attribute')],
+                    'a.attribute_id = v.attribute_id',
+                    []
+                )
+                ->where('v.' . $linkField . ' = ?', $product->getData($linkField))
+                ->where('a.attribute_code = ?', 'small_image');
+            $smallImageValues = $connection->fetchCol($select);
+
+            // every row the save wrote, including the other store views of the website for website scope
+            $this->assertNotEmpty($smallImageValues);
+            foreach ($smallImageValues as $value) {
+                $this->assertStringNotContainsString('.tmp', $value);
+                $this->assertStringStartsWith('/m/a/magento_image', $value);
+            }
+            $this->assertStringNotContainsString(
+                '.tmp',
+                (string) $this->productResource->getAttributeRawValue($product->getId(), 'image', $storeId)
+            );
+        } finally {
+            $smallImage->setIsGlobal($originalScope);
+            $attributeRepository->save($smallImage);
+            $this->objectManager->get(EavConfig::class)->clear();
+        }
+    }
+
+    /**
+     * @return array
+     */
+    public static function roleAttributeScopeProvider(): array
+    {
+        return [
+            'store view (core default)' => [ScopedAttributeInterface::SCOPE_STORE],
+            'website' => [ScopedAttributeInterface::SCOPE_WEBSITE],
+            'global' => [ScopedAttributeInterface::SCOPE_GLOBAL],
+        ];
     }
 
     /**
